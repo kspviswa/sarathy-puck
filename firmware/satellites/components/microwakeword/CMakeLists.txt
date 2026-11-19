@@ -43,3 +43,4 @@ idf_component_register(
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-unused-parameter -Wno-maybe-uninitialized)
 target_include_directories(${COMPONENT_LIB} PRIVATE ${MF_DIR}/tools)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE FIXED_POINT=16)

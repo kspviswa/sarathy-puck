@@ -5,4 +5,5 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/env.sh"
 PORT="${ESPPORT:-/dev/cu.usbmodem1101}"
 cd "$ROOT/firmware/satellites"
-idf.py -p "$PORT" build flash monitor
+idf.py -p "$PORT" build flash
+exec "$ROOT/scripts/monitor-satellites.sh"

@@ -19,6 +19,8 @@ static const char *TAG = "board_audio";
 #define I2S_DOUT GPIO_NUM_16
 #define I2S_DIN GPIO_NUM_15
 
+/* ES7210 + ES8311 share one I2S bus — rates must match (see xiaozhi waveshare board). */
+#define I2S_HW_RATE 24000
 #define MIC_RATE 16000
 #define MIC_GAIN_DB 30.0f
 
@@ -27,11 +29,35 @@ static i2s_chan_handle_t s_tx;
 static i2s_chan_handle_t s_rx;
 static esp_codec_dev_handle_t s_out;
 static esp_codec_dev_handle_t s_in;
-static int s_out_rate = 24000;
+static int s_out_rate = I2S_HW_RATE;
 static bool s_out_muted = true;
 static SemaphoreHandle_t s_mic_mtx;
+/* Largest uplink frame: 320 @ 16 kHz -> 480 @ 24 kHz */
+static int16_t s_hw_read_buf[512];
 
 static void reopen_mic_locked(void);
+
+static size_t mic_samples_to_hw(size_t mic_samples) { return mic_samples * 3 / 2; }
+
+#define MIC_SW_GAIN 4
+/* 24k -> 16k: causal 3-tap low-pass, then linear interpolation (3 in -> 2 out), plus software gain. */
+static void downsample_24k_to_16k(const int16_t *in, int16_t *out, size_t out_samples) {
+    static int32_t x1, x2; /* previous two input samples */
+    const size_t n_in = out_samples * 3 / 2;
+    int32_t sm[n_in];
+    for (size_t j = 0; j < n_in; j++) {
+        int32_t x0 = in[j];
+        sm[j] = (x2 + 2 * x1 + x0) / 4;
+        x2 = x1;
+        x1 = x0;
+    }
+    for (size_t i = 0; i < out_samples; i++) {
+        size_t j = (i * 3) / 2;
+        int32_t v = (i & 1) ? (sm[j] + sm[j + 1 < n_in ? j + 1 : j]) / 2 : sm[j];
+        v *= MIC_SW_GAIN;
+        out[i] = (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+    }
+}
 
 static esp_err_t i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t val) {
     i2c_master_dev_handle_t dev;
@@ -101,7 +127,7 @@ static esp_err_t init_duplex_i2s(void) {
     i2s_tdm_config_t tdm_cfg = {
         .clk_cfg =
             {
-                .sample_rate_hz = MIC_RATE,
+                .sample_rate_hz = I2S_HW_RATE,
                 .clk_src = I2S_CLK_SRC_DEFAULT,
                 .mclk_multiple = I2S_MCLK_MULTIPLE_256,
                 .bclk_div = 8,
@@ -173,14 +199,14 @@ void board_audio_init(void) {
     s_in = esp_codec_dev_new(&in_cfg);
     esp_codec_dev_sample_info_t fs_in = {
         .bits_per_sample = 16,
-        .channel = 1,
+        .channel = 4,
         .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0),
-        .sample_rate = MIC_RATE,
+        .sample_rate = I2S_HW_RATE,
     };
     ESP_ERROR_CHECK(esp_codec_dev_open(s_in, &fs_in));
     ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(s_in, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), MIC_GAIN_DB));
 
-    ESP_LOGI(TAG, "Audio ready (mic %d Hz TDM ch0, speaker %d Hz)", MIC_RATE, s_out_rate);
+    ESP_LOGI(TAG, "Audio ready (I2S %d Hz, uplink %d Hz, speaker %d Hz)", I2S_HW_RATE, MIC_RATE, s_out_rate);
 }
 
 int board_audio_write_pcm(const void *data, size_t bytes) {
@@ -195,17 +221,24 @@ int board_audio_read_pcm(int16_t *out, size_t samples) {
     if (!s_in || !out || samples == 0) {
         return -1;
     }
+    const size_t hw_samples = mic_samples_to_hw(samples);
+    if (hw_samples > sizeof(s_hw_read_buf) / sizeof(s_hw_read_buf[0])) {
+        return -1;
+    }
     if (s_mic_mtx && xSemaphoreTake(s_mic_mtx, pdMS_TO_TICKS(200)) != pdTRUE) {
         return -1;
     }
-    int want = (int)(samples * sizeof(int16_t));
-    int n = esp_codec_dev_read(s_in, out, want);
+    const int hw_bytes = (int)(hw_samples * sizeof(int16_t));
+    /* esp_codec_dev_read returns ESP_CODEC_DEV_OK (0) on success, NOT a byte count. */
+    int got = (esp_codec_dev_read(s_in, s_hw_read_buf, hw_bytes) == ESP_CODEC_DEV_OK) ? hw_bytes : 0;
     if (s_mic_mtx) {
         xSemaphoreGive(s_mic_mtx);
     }
-    if (n < want) {
+    if (got < hw_bytes) {
+        ESP_LOGW(TAG, "mic read short %d/%d", got, hw_bytes);
         return -1;
     }
+    downsample_24k_to_16k(s_hw_read_buf, out, samples);
     return 0;
 }
 
@@ -215,9 +248,9 @@ static void reopen_mic_locked(void) {
     }
     esp_codec_dev_sample_info_t fs_in = {
         .bits_per_sample = 16,
-        .channel = 1,
+        .channel = 4,
         .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0),
-        .sample_rate = MIC_RATE,
+        .sample_rate = I2S_HW_RATE,
     };
     esp_codec_dev_close(s_in);
     esp_codec_dev_open(s_in, &fs_in);
@@ -227,6 +260,9 @@ static void reopen_mic_locked(void) {
 void board_audio_set_output_rate(int sample_rate_hz) {
     if (!s_out || sample_rate_hz <= 0 || sample_rate_hz == s_out_rate) {
         return;
+    }
+    if (sample_rate_hz != I2S_HW_RATE) {
+        ESP_LOGW(TAG, "TTS %d Hz != I2S HW %d Hz — playback may need reinit", sample_rate_hz, I2S_HW_RATE);
     }
     s_out_rate = sample_rate_hz;
     esp_codec_dev_sample_info_t fs = {.bits_per_sample = 16, .channel = 1, .sample_rate = s_out_rate};

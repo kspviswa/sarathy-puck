@@ -16,6 +16,9 @@
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/stream_buffer.h"
+#include "esp_wifi.h"
+#include "esp_heap_caps.h"
 
 static const char *TAG = "satellites";
 
@@ -23,7 +26,9 @@ static const char *TAG = "satellites";
 #define MIC_CHUNK_SAMPLES 320
 #define MAX_UTTERANCE_MS 30000
 #define SILENCE_END_MS 800
-#define SILENCE_ABS_MEAN 350
+#define SILENCE_ABS_MEAN 600     /* mean |sample| below this = silence (mic has 4x SW gain) */
+#define SPEECH_ABS_MEAN 900      /* above this = speech started */
+#define NO_SPEECH_TIMEOUT_MS 5000 /* give up if nothing is said after the wake word */
 
 static satellites_config_t s_cfg;
 static esp_websocket_client_handle_t s_ws;
@@ -34,10 +39,57 @@ static volatile bool s_ws_connected;
 static char s_device_id[DEVICE_ID_MAX];
 static int64_t s_listen_started_us;
 static int s_silent_chunks;
+static bool s_heard_speech;
 static bool s_wake_engine_started;
 static esp_timer_handle_t s_wake_resume_timer;
 static int64_t s_last_wake_us;
 static volatile bool s_tts_pcm_ok;
+static StreamBufferHandle_t s_play_sb;
+static volatile bool s_tts_done_pending;
+static uint8_t s_odd_byte;
+static bool s_have_odd;
+static uint32_t s_pb_bytes, s_pb_underruns, s_pb_overflow;
+
+/* Playback task: decouples WebSocket RX from the I2S write so Wi-Fi jitter does not underrun the DMA. */
+static void play_task(void *arg) {
+    static uint8_t buf[2400];
+    bool primed = false;
+    for (;;) {
+        if (!primed) {
+            /* pre-buffer ~150 ms @24k before starting, or start if the reply is complete */
+            if (xStreamBufferBytesAvailable(s_play_sb) < 7200 && !s_tts_done_pending) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            primed = true;
+        }
+        size_t n = xStreamBufferReceive(s_play_sb, buf, sizeof(buf), pdMS_TO_TICKS(60));
+        if (n > 0) {
+            board_audio_write_pcm(buf, n & ~1u);
+            s_pb_bytes += n;
+        } else {
+            if (s_tts_done_pending) {
+                static const int16_t sil[1200];
+                board_audio_write_pcm(sil, sizeof(sil)); /* flush DMA tail before muting */
+                board_audio_output_mute(true);
+                board_set_led_mode(LED_IDLE);
+                ESP_LOGI(TAG, "playback done bytes=%lu underruns=%lu overflow=%lu", (unsigned long)s_pb_bytes,
+                         (unsigned long)s_pb_underruns, (unsigned long)s_pb_overflow);
+                s_tts_done_pending = false;
+                s_have_odd = false;
+                primed = false;
+            } else if (s_tts_pcm_ok) {
+                s_pb_underruns++;
+                ESP_LOGW(TAG, "playback underrun #%lu", (unsigned long)s_pb_underruns);
+                primed = false; /* re-prime after underrun */
+            }
+        }
+    }
+}
+static uint32_t s_listen_pcm_bytes;
+static uint32_t s_listen_pcm_chunks;
+static uint32_t s_listen_pcm_read_fail;
+static uint32_t s_listen_pcm_send_fail;
 
 #define WAKE_COOLDOWN_US 2500000
 #define WAKE_ARM_DELAY_MS 3000
@@ -127,12 +179,17 @@ static void handle_json(const char *data, int len) {
         if (!s_listening) {
             board_set_led_mode(LED_SPEAKING);
         }
+        if (s_tts_done_pending) {
+            s_tts_done_pending = false;
+        }
+        if (!s_tts_pcm_ok) {
+            s_pb_bytes = s_pb_underruns = s_pb_overflow = 0;
+            board_audio_output_mute(false);
+        }
         s_tts_pcm_ok = true;
-        board_audio_output_mute(false);
     } else if (strcmp(type->valuestring, "tts.done") == 0) {
         s_tts_pcm_ok = false;
-        board_audio_output_mute(true);
-        board_set_led_mode(LED_IDLE);
+        s_tts_done_pending = true; /* play_task mutes after the queue drains */
     }
     cJSON_Delete(root);
 }
@@ -160,7 +217,28 @@ static void ws_event(void *handler, const char *base, int32_t id, void *data) {
                 handle_json(ev->data_ptr, ev->data_len);
             } else if (opc == WS_TRANSPORT_OPCODES_BINARY && ev->data_len > 0) {
                 if (s_tts_pcm_ok) {
-                    board_audio_write_pcm(ev->data_ptr, ev->data_len);
+                    {
+                        static int64_t last_us;
+                        int64_t now = esp_timer_get_time();
+                        if (ev->payload_offset == 0) {
+                            if (last_us && now - last_us > 150000 && now - last_us < 5000000) {
+                                ESP_LOGW(TAG, "pcm gap %d ms (queued=%u B, frame=%d B)", (int)((now - last_us) / 1000),
+                                         (unsigned)xStreamBufferBytesAvailable(s_play_sb), (int)ev->payload_len);
+                            }
+                            last_us = now;
+                        }
+                    }
+                    const uint8_t *p = (const uint8_t *)ev->data_ptr;
+                    size_t len = ev->data_len;
+                    if (s_have_odd) { /* keep 16-bit alignment across fragments */
+                        uint8_t pair[2] = {s_odd_byte, p[0]};
+                        xStreamBufferSend(s_play_sb, pair, 2, pdMS_TO_TICKS(500));
+                        p++; len--; s_have_odd = false;
+                    }
+                    if (len & 1) { s_odd_byte = p[len - 1]; s_have_odd = true; len--; }
+                    if (len && xStreamBufferSend(s_play_sb, p, len, pdMS_TO_TICKS(2000)) != len) {
+                        s_pb_overflow++;
+                    }
                 } else {
                     ESP_LOGD(TAG, "drop %d B PCM (no tts.sentence yet)", ev->data_len);
                 }
@@ -180,6 +258,10 @@ static void start_listen(bool from_wake) {
     s_listen_from_wake = from_wake;
     s_listen_started_us = esp_timer_get_time();
     s_silent_chunks = 0;
+    s_listen_pcm_bytes = 0;
+    s_listen_pcm_chunks = 0;
+    s_listen_pcm_read_fail = 0;
+    s_listen_pcm_send_fail = 0;
     microwakeword_set_paused(true);
     board_set_led_mode(LED_LISTENING);
     cJSON *m = cJSON_CreateObject();
@@ -200,7 +282,9 @@ static void stop_listen(void) {
     cJSON_Delete(m);
     board_set_led_mode(LED_IDLE);
     schedule_wake_resume();
-    ESP_LOGI(TAG, "listen.stop");
+    ESP_LOGI(TAG, "listen.stop pcm_bytes=%lu chunks=%lu read_fail=%lu send_fail=%lu",
+             (unsigned long)s_listen_pcm_bytes, (unsigned long)s_listen_pcm_chunks,
+             (unsigned long)s_listen_pcm_read_fail, (unsigned long)s_listen_pcm_send_fail);
 }
 
 static void wake_resume_timer_cb(void *arg) {
@@ -266,21 +350,46 @@ static void mic_stream_task(void *arg) {
                 continue;
             }
             if (board_audio_read_pcm(buf, MIC_CHUNK_SAMPLES) == 0) {
-                esp_websocket_client_send_bin(s_ws, (const char *)buf, MIC_CHUNK_SAMPLES * sizeof(int16_t),
-                                              pdMS_TO_TICKS(500));
-                if (s_listen_from_wake) {
-                    int mean = pcm_abs_mean(buf, MIC_CHUNK_SAMPLES);
-                    if (mean < SILENCE_ABS_MEAN) {
-                        s_silent_chunks++;
-                        if (s_silent_chunks >= silent_need) {
-                            stop_listen();
-                        }
-                    } else {
-                        s_silent_chunks = 0;
+                const int pcm_bytes = MIC_CHUNK_SAMPLES * (int)sizeof(int16_t);
+                int sent = esp_websocket_client_send_bin(s_ws, (const char *)buf, pcm_bytes, pdMS_TO_TICKS(500));
+                if (sent == pcm_bytes) {
+                    s_listen_pcm_bytes += (uint32_t)pcm_bytes;
+                    s_listen_pcm_chunks++;
+                } else {
+                    s_listen_pcm_send_fail++;
+                    if (s_listen_pcm_send_fail <= 3) {
+                        ESP_LOGW(TAG, "WS bin send %d (want %d)", sent, pcm_bytes);
                     }
                 }
+                if (s_listen_from_wake) {
+                    int mean = pcm_abs_mean(buf, MIC_CHUNK_SAMPLES);
+                    static int dbg_c;
+                    if (++dbg_c % 10 == 0) {
+                        ESP_LOGI(TAG, "vad mean=%d speech=%d silent=%d", mean, s_heard_speech, s_silent_chunks);
+                    }
+                    if (mean >= SPEECH_ABS_MEAN) {
+                        s_heard_speech = true;
+                        s_silent_chunks = 0;
+                    } else if (s_heard_speech) {
+                        if (mean < SILENCE_ABS_MEAN) {
+                            if (++s_silent_chunks >= silent_need) {
+                                stop_listen();
+                            }
+                        } else {
+                            s_silent_chunks = 0;
+                        }
+                    } else if (elapsed_ms >= NO_SPEECH_TIMEOUT_MS) {
+                        ESP_LOGW(TAG, "no speech after wake, stopping");
+                        stop_listen();
+                    }
+                }
+            } else {
+                s_listen_pcm_read_fail++;
+                if (s_listen_pcm_read_fail <= 3) {
+                    ESP_LOGW(TAG, "mic read failed while listening");
+                }
             }
-            vTaskDelay(pdMS_TO_TICKS(20));
+            taskYIELD();
         } else {
             vTaskDelay(pdMS_TO_TICKS(50));
         }
@@ -333,6 +442,7 @@ static void connect_ws(void) {
         .uri = uri,
         .reconnect_timeout_ms = 1000,
         .network_timeout_ms = 10000,
+        .buffer_size = 4096,
     };
     s_ws = esp_websocket_client_init(&wscfg);
     esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event, NULL);
@@ -345,6 +455,17 @@ void satellites_app_start(const satellites_config_t *cfg) {
     ensure_device_id();
     board_audio_init();
     board_buttons_init();
+    esp_wifi_set_ps(WIFI_PS_NONE); /* modem sleep adds RX jitter -> audio gaps */
+    {
+        StaticStreamBuffer_t *st = heap_caps_malloc(sizeof(StaticStreamBuffer_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        uint8_t *mem = heap_caps_malloc(96001, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!st || !mem) {
+            ESP_LOGE(TAG, "playback buffer alloc failed");
+            return;
+        }
+        s_play_sb = xStreamBufferCreateStatic(96000, 1, mem, st);
+    }
+    xTaskCreate(play_task, "play", 4096, NULL, 6, NULL);
 
     if (s_cfg.srv_host[0] == '\0') {
         ESP_LOGE(TAG, "srv_host empty — re-open portal and set Mac LAN IP");

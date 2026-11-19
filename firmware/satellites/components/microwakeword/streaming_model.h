@@ -21,6 +21,7 @@ class StreamingModel {
   virtual void log_model_config() = 0;
   virtual bool determine_detected() = 0;
 
+  float last_average_{0.0f};
   bool perform_streaming_inference(const int8_t features[PREPROCESSOR_FEATURE_SIZE]);
   void reset_probabilities();
   bool load_model(tflite::MicroMutableOpResolver<20> &op_resolver);

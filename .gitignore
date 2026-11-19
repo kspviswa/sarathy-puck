@@ -5,6 +5,7 @@ tools/esp-idf/
 firmware/xiaozhi-esp32/
 firmware/esp32-s3-tailnet-speaker/
 backups/*.bin
+logs/serial/*.log
 sdkconfig.credentials
 firmware/**/sdkconfig
 firmware/**/sdkconfig.old

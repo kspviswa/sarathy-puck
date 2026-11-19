@@ -12,6 +12,8 @@
 namespace mww {
 
 static const char *TAG = "mww";
+/* JSON tensor_arena_size is sized for ESPHome's allocator; this TFLM build needs a little more. */
+static constexpr size_t ARENA_SLACK = 4096;
 
 bool register_streaming_ops(tflite::MicroMutableOpResolver<20> &op_resolver) {
   return op_resolver.AddCallOnce() == kTfLiteOk && op_resolver.AddVarHandle() == kTfLiteOk &&
@@ -34,9 +36,9 @@ void WakeWordModel::log_model_config() {
 bool StreamingModel::load_model(tflite::MicroMutableOpResolver<20> &op_resolver) {
   if (tensor_arena_ == nullptr) {
     tensor_arena_ =
-        (uint8_t *)heap_caps_malloc(tensor_arena_size_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        (uint8_t *)heap_caps_malloc(tensor_arena_size_ + ARENA_SLACK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (tensor_arena_ == nullptr) {
-      tensor_arena_ = (uint8_t *)heap_caps_malloc(tensor_arena_size_, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      tensor_arena_ = (uint8_t *)heap_caps_malloc(tensor_arena_size_ + ARENA_SLACK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     if (tensor_arena_ == nullptr) {
       ESP_LOGE(TAG, "tensor arena alloc failed");
@@ -61,12 +63,14 @@ bool StreamingModel::load_model(tflite::MicroMutableOpResolver<20> &op_resolver)
 
   if (interpreter_ == nullptr) {
     interpreter_ = std::unique_ptr<tflite::MicroInterpreter>(
-        new tflite::MicroInterpreter(model, op_resolver, tensor_arena_, tensor_arena_size_, mrv_));
+        new tflite::MicroInterpreter(model, op_resolver, tensor_arena_, tensor_arena_size_ + ARENA_SLACK, mrv_));
     if (interpreter_->AllocateTensors() != kTfLiteOk) {
       ESP_LOGE(TAG, "AllocateTensors failed");
       return false;
     }
 
+    ESP_LOGI(TAG, "arena used %u of %u bytes", (unsigned)interpreter_->arena_used_bytes(),
+             (unsigned)(tensor_arena_size_ + ARENA_SLACK));
     TfLiteTensor *input = interpreter_->input(0);
     if ((input->dims->size != 3) || (input->dims->data[0] != 1) ||
         (input->dims->data[2] != PREPROCESSOR_FEATURE_SIZE)) {
@@ -150,6 +154,7 @@ bool WakeWordModel::determine_detected() {
     sum += prob;
   }
   float sliding_window_average = static_cast<float>(sum) / static_cast<float>(255 * sliding_window_size_);
+  last_average_ = sliding_window_average;
   if (sliding_window_average > probability_cutoff_) {
     ESP_LOGI(TAG, "'%s' detected (avg %.3f)", wake_word_.c_str(), sliding_window_average);
     return true;

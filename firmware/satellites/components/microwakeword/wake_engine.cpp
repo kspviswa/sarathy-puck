@@ -4,12 +4,16 @@
 #include "streaming_model.h"
 
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
 
 #include <cJSON.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/stream_buffer.h>
+#include <esp_heap_caps.h>
 
 extern "C" {
 #include "tensorflow/lite/experimental/microfrontend/lib/frontend.h"
@@ -37,6 +41,36 @@ static bool s_frontend_ok;
 static int16_t *s_preproc_buf;
 static uint16_t s_feature_step_ms = 10;
 static int s_ignore_windows;
+static StreamBufferHandle_t s_pcm_sb;
+static StreamBufferHandle_t psram_stream_buffer(size_t size) {
+  static StaticStreamBuffer_t *dummy;
+  (void)dummy;
+  StaticStreamBuffer_t *st = (StaticStreamBuffer_t *)heap_caps_malloc(sizeof(StaticStreamBuffer_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint8_t *st_buf = (uint8_t *)heap_caps_malloc(size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!st_buf) st_buf = (uint8_t *)heap_caps_malloc(size + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!st || !st_buf) return NULL;
+  return xStreamBufferCreateStatic(size, 1, st_buf, st);
+}
+
+static uint16_t s_sps = 160;
+
+/* Reader decoupled from inference so slow Invoke() cannot overflow the I2S DMA and drop audio. */
+static void reader_task(void *) {
+  static int16_t chunk[160];
+  while (s_running) {
+    if (s_paused || !s_read) {
+      xStreamBufferReset(s_pcm_sb);
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+    if (s_read(chunk, s_sps) != 0) {
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+    xStreamBufferSend(s_pcm_sb, chunk, s_sps * sizeof(int16_t), 0);
+  }
+  vTaskDelete(nullptr);
+}
 static const int MIN_SLICES_BEFORE_DETECTION = 74;
 
 static bool parse_config(float *cutoff, size_t *window, size_t *arena, uint16_t *step_ms, char *wake_name,
@@ -134,23 +168,30 @@ static void wake_task(void *) {
       continue;
     }
     int64_t t0 = esp_timer_get_time();
-    if (!s_read || s_read(s_preproc_buf, samples_per_step) != 0) {
-      vTaskDelay(pdMS_TO_TICKS(20));
+    if (xStreamBufferReceive(s_pcm_sb, s_preproc_buf, samples_per_step * sizeof(int16_t), pdMS_TO_TICKS(100)) !=
+        samples_per_step * sizeof(int16_t)) {
       continue;
     }
 
     int8_t features[mww::PREPROCESSOR_FEATURE_SIZE];
     if (!generate_features(s_preproc_buf, samples_per_step, features)) {
-      vTaskDelay(pdMS_TO_TICKS(s_feature_step_ms));
       continue;
     }
 
+    {
+      static int dbg_n; static int dbg_peak; static float dbg_maxp;
+      for (uint16_t i = 0; i < samples_per_step; i++) { int a = abs(s_preproc_buf[i]); if (a > dbg_peak) dbg_peak = a; }
+      if (s_model->last_average_ > dbg_maxp) dbg_maxp = s_model->last_average_;
+      if (++dbg_n >= 200) {
+        ESP_LOGI(TAG, "dbg 2s: peak=%d max_avg_prob=%.3f", dbg_peak, (double)dbg_maxp);
+        dbg_n = 0; dbg_peak = 0; dbg_maxp = 0;
+      }
+    }
     s_model->perform_streaming_inference(features);
     if (s_ignore_windows < 0) {
       s_ignore_windows++;
     }
     if (s_ignore_windows < 0) {
-      vTaskDelay(pdMS_TO_TICKS(s_feature_step_ms));
       continue;
     }
 
@@ -163,10 +204,7 @@ static void wake_task(void *) {
       }
     }
 
-    int64_t elapsed_ms = (esp_timer_get_time() - t0) / 1000;
-    if (elapsed_ms < s_feature_step_ms) {
-      vTaskDelay(pdMS_TO_TICKS(s_feature_step_ms - (uint32_t)elapsed_ms));
-    }
+    (void)t0;
   }
   vTaskDelete(nullptr);
 }
@@ -221,7 +259,14 @@ extern "C" void microwakeword_start(microwakeword_read_fn read_pcm, microwakewor
   }
 
   s_ignore_windows = -MIN_SLICES_BEFORE_DETECTION;
+  s_sps = samples_per_step;
+  s_pcm_sb = psram_stream_buffer(32000);
+  if (!s_pcm_sb) {
+    ESP_LOGE(TAG, "pcm stream buffer alloc failed");
+    return;
+  }
   s_paused = false;
+  xTaskCreatePinnedToCore(reader_task, "mww_rd", 4096, nullptr, 5, nullptr, 0);
   xTaskCreatePinnedToCore(wake_task, "mww", 12288, nullptr, 4, nullptr, 1);
   ESP_LOGI(TAG, "microWakeWord started");
 }
