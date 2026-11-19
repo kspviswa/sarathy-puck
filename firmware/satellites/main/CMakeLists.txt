@@ -1,0 +1,24 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "wifi_provision.c"
+        "nvs_config.c"
+        "board.c"
+        "board_audio.c"
+        "board_buttons.c"
+        "satellites_app.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_server
+        json
+        driver
+        esp_timer
+        espressif__led_strip
+        espressif__esp_codec_dev
+        espressif__esp_websocket_client
+        microwakeword
+)

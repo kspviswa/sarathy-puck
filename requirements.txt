@@ -1,0 +1,2 @@
+esptool>=4.7
+websockets>=12.0

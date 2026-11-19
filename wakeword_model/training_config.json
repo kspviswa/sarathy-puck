@@ -1,0 +1,21 @@
+{
+  "WAKE_WORD_NAME": "hey_sarathy",
+  "CLIP_DURATION_MS": 1500,
+  "PROBABILITY_CUTOFF": 0.85,
+  "TEST_VARIANTS": [
+    "\u0939\u0947 \u0938\u093e\u0930\u0924\u0940",
+    "\u0939\u0947 \u0938\u093e\u0930\u093e\u0924\u0940"
+  ],
+  "SAMPLES_PER_COMBO": 250,
+  "LANGUAGE": "hi_IN",
+  "VOICE_QUALITY": "medium",
+  "NEGATIVE_CLASS_WEIGHT": 20,
+  "TRAINING_STEPS": 10000,
+  "EVAL_STEP_INTERVAL": 2000,
+  "USE_DINNER_PARTY_EVAL": false,
+  "VOICES": {
+    "hi_IN-pratham-medium": "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/pratham/medium/hi_IN-pratham-medium.onnx",
+    "hi_IN-priyamvada-medium": "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium/hi_IN-priyamvada-medium.onnx",
+    "hi_IN-rohan-medium": "https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/rohan/medium/hi_IN-rohan-medium.onnx"
+  }
+}
