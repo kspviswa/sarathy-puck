@@ -207,7 +207,10 @@ static void ws_event(void *handler, const char *base, int32_t id, void *data) {
             break;
         case WEBSOCKET_EVENT_DISCONNECTED:
             s_ws_connected = false;
-            s_listening = false;
+            if (s_listening) {
+                s_listening = false;
+                schedule_wake_resume(); /* otherwise the wake engine stays paused forever */
+            }
             ESP_LOGW(TAG, "WebSocket disconnected");
             board_set_led_mode(LED_THINKING);
             break;
