@@ -1,5 +1,8 @@
 #include "board_audio.h"
 
+#include <math.h>
+#include <string.h>
+
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
@@ -30,6 +33,7 @@ static i2s_chan_handle_t s_rx;
 static esp_codec_dev_handle_t s_out;
 static esp_codec_dev_handle_t s_in;
 static int s_out_rate = I2S_HW_RATE;
+static uint8_t s_out_vol = BOARD_AUDIO_VOL_DEFAULT;
 static bool s_out_muted = true;
 static SemaphoreHandle_t s_mic_mtx;
 /* Largest uplink frame: 320 @ 16 kHz -> 480 @ 24 kHz */
@@ -187,7 +191,7 @@ void board_audio_init(void) {
     s_out = esp_codec_dev_new(&out_cfg);
     esp_codec_dev_sample_info_t fs_out = {.bits_per_sample = 16, .channel = 1, .sample_rate = s_out_rate};
     ESP_ERROR_CHECK(esp_codec_dev_open(s_out, &fs_out));
-    ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(s_out, 65));
+    ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(s_out, s_out_vol));
     s_out_muted = true;
     ESP_ERROR_CHECK(esp_codec_dev_set_out_mute(s_out, true));
 
@@ -268,7 +272,7 @@ void board_audio_set_output_rate(int sample_rate_hz) {
     esp_codec_dev_sample_info_t fs = {.bits_per_sample = 16, .channel = 1, .sample_rate = s_out_rate};
     esp_codec_dev_close(s_out);
     esp_codec_dev_open(s_out, &fs);
-    esp_codec_dev_set_out_vol(s_out, 65);
+    esp_codec_dev_set_out_vol(s_out, s_out_vol);
     esp_codec_dev_set_out_mute(s_out, s_out_muted);
     if (s_mic_mtx && xSemaphoreTake(s_mic_mtx, pdMS_TO_TICKS(500)) == pdTRUE) {
         reopen_mic_locked();
@@ -285,6 +289,50 @@ void board_audio_output_mute(bool mute) {
     s_out_muted = mute;
     esp_codec_dev_set_out_mute(s_out, mute);
     if (!mute) {
-        esp_codec_dev_set_out_vol(s_out, 65);
+        esp_codec_dev_set_out_vol(s_out, s_out_vol);
+    }
+}
+
+uint8_t board_audio_get_volume(void) { return s_out_vol; }
+
+void board_audio_set_volume(uint8_t level) {
+    if (level > BOARD_AUDIO_VOL_MAX) {
+        level = BOARD_AUDIO_VOL_MAX;
+    }
+    s_out_vol = level;
+    if (s_out && !s_out_muted) {
+        esp_codec_dev_set_out_vol(s_out, s_out_vol);
+    }
+}
+
+void board_audio_play_beep_hz(int freq_hz, int duration_ms) {
+    if (!s_out || freq_hz <= 0 || duration_ms <= 0) {
+        return;
+    }
+    const bool was_muted = s_out_muted;
+    board_audio_output_mute(false);
+
+    const int total = (s_out_rate * duration_ms) / 1000;
+    int16_t chunk[240];
+    const float amp = 0.22f * 32767.0f;
+    int i = 0;
+    while (i < total) {
+        int n = total - i;
+        if (n > (int)(sizeof(chunk) / sizeof(chunk[0]))) {
+            n = (int)(sizeof(chunk) / sizeof(chunk[0]));
+        }
+        for (int j = 0; j < n; j++) {
+            float t = (float)(i + j) / (float)s_out_rate;
+            chunk[j] = (int16_t)(amp * sinf(2.0f * (float)M_PI * (float)freq_hz * t));
+        }
+        board_audio_write_pcm(chunk, (size_t)n * sizeof(int16_t));
+        i += n;
+    }
+    int16_t sil[120];
+    memset(sil, 0, sizeof(sil));
+    board_audio_write_pcm(sil, sizeof(sil));
+
+    if (was_muted) {
+        board_audio_output_mute(true);
     }
 }

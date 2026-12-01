@@ -101,3 +101,36 @@ void nvs_config_clear_wifi(void) {
     nvs_commit(h);
     nvs_close(h);
 }
+
+bool nvs_spk_volume_load(uint8_t *out) {
+    if (!out) {
+        return false;
+    }
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+        *out = 65;
+        return false;
+    }
+    uint8_t v = 65;
+    esp_err_t err = nvs_get_u8(h, NVS_KEY_SPK_VOL, &v);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        *out = 65;
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+bool nvs_spk_volume_save(uint8_t vol) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return false;
+    }
+    esp_err_t err = nvs_set_u8(h, NVS_KEY_SPK_VOL, vol);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err == ESP_OK;
+}

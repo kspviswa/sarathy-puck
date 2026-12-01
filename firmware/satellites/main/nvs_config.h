@@ -11,6 +11,7 @@
 #define NVS_KEY_SRV_PORT "srv_port"
 #define NVS_KEY_TOKEN "token"
 #define NVS_KEY_DEVICE_ID "device_id"
+#define NVS_KEY_SPK_VOL "spk_vol"
 
 #define WIFI_SSID_MAX 32
 #define WIFI_PASS_MAX 64
@@ -33,3 +34,7 @@ bool nvs_config_migrate_legacy_server(satellites_config_t *cfg);
 bool nvs_config_save(const satellites_config_t *cfg);
 bool nvs_config_has_wifi(const satellites_config_t *cfg);
 void nvs_config_clear_wifi(void);
+
+/** Local speaker level 0–100 (default 65 if unset). */
+bool nvs_spk_volume_load(uint8_t *out);
+bool nvs_spk_volume_save(uint8_t vol);

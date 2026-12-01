@@ -71,12 +71,12 @@ flowchart TB
   BOOT --> C2["<b>At power-on, held:</b> erase Wi‑Fi NVS → setup portal<br/><b>Else:</b> unused at runtime<br/><b>Flash mode:</b> hold + reset (download)"]
 
   K1 --> C3["<b>Firmware today:</b> PTT — hold = listen.start,<br/>release = listen.stop"]
-  K2 --> C4["<b>Firmware today:</b> no op<br/><b>Planned:</b> volume down"]
-  K3 --> C5["<b>Firmware today:</b> no op<br/><b>Planned:</b> volume up"]
+  K2 --> C4["<b>Firmware:</b> volume − (step 5)<br/>Beep @ new level · NVS"]
+  K3 --> C5["<b>Firmware:</b> volume + (step 5)<br/>Beep @ new level · NVS"]
 
   style C3 fill:#2d5016,color:#fff
-  style C4 fill:#333,color:#aaa
-  style C5 fill:#333,color:#aaa
+  style C4 fill:#1a3d5c,color:#fff
+  style C5 fill:#1a3d5c,color:#fff
 ```
 
 Only **KEY1 / EXIO9** is implemented in `firmware/satellites/main/board_buttons.c` today; **EXIO10** and **EXIO11** are documented for the volume feature.
@@ -87,10 +87,10 @@ Only **KEY1 / EXIO9** is implemented in `firmware/satellites/main/board_buttons.
 | **RESET** | `CHIP_PU` reset | Reboot | — |
 | **BOOT** | GPIO0 | Hold @ boot → Wi‑Fi portal; esptool flash | — |
 | **KEY1** | EXIO9 | **Push-to-talk** (hold talk) | — |
-| **KEY2** | EXIO10 | — | **Volume −** (local `esp_codec_dev_set_out_vol`) |
-| **KEY3** | EXIO11 | — | **Volume +** |
+| **KEY2** | EXIO10 | **Volume −** (step **5**, beep, NVS) | — |
+| **KEY3** | EXIO11 | **Volume +** (step **5**, beep, NVS) | — |
 
-When volume ships: add `board_button_key2_down()` / `key3` on **EXIO10/11**, update the mermaid **Planned** callouts, optional **NVS** for level—keep this same Waveshare reference image as the physical anchor.
+Speaker level is **0–100** via `esp_codec_dev_set_out_vol`; change `BOARD_AUDIO_VOL_STEP` in `board_audio.h` to **10** for coarser steps. Volume is ignored during PTT/listen and server TTS playback.
 
 Wake word **hey_sarathy** needs **no button** — microphone stays hot for on-device inference only until a wake hit opens the listen window.
 

@@ -8,6 +8,7 @@
 #include "board_audio.h"
 #include "board_buttons.h"
 #include "microwakeword.h"
+#include "nvs_config.h"
 #include "cJSON.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -402,6 +403,45 @@ static void mic_stream_task(void *arg) {
     }
 }
 
+static void apply_volume_delta(int delta) {
+    int v = (int)board_audio_get_volume() + delta;
+    if (v < BOARD_AUDIO_VOL_MIN) {
+        v = BOARD_AUDIO_VOL_MIN;
+    }
+    if (v > BOARD_AUDIO_VOL_MAX) {
+        v = BOARD_AUDIO_VOL_MAX;
+    }
+    board_audio_set_volume((uint8_t)v);
+    nvs_spk_volume_save((uint8_t)v);
+    board_audio_play_beep_hz(523, 200);
+    ESP_LOGI(TAG, "speaker volume %d", v);
+}
+
+static void volume_task(void *arg) {
+    bool was2 = false;
+    bool was3 = false;
+    while (true) {
+        bool k2 = board_button_key2_down();
+        bool k3 = board_button_key3_down();
+        if (!s_listening && !s_tts_pcm_ok) {
+            if (k2 && !was2) {
+                vTaskDelay(pdMS_TO_TICKS(60));
+                if (board_button_key2_down()) {
+                    apply_volume_delta(-BOARD_AUDIO_VOL_STEP);
+                }
+            } else if (k3 && !was3) {
+                vTaskDelay(pdMS_TO_TICKS(60));
+                if (board_button_key3_down()) {
+                    apply_volume_delta(BOARD_AUDIO_VOL_STEP);
+                }
+            }
+        }
+        was2 = k2;
+        was3 = k3;
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+}
+
 static void ptt_task(void *arg) {
     bool was_down = false;
     while (true) {
@@ -460,6 +500,12 @@ void satellites_app_start(const satellites_config_t *cfg) {
     memcpy(&s_cfg, cfg, sizeof(s_cfg));
     ensure_device_id();
     board_audio_init();
+    {
+        uint8_t vol = BOARD_AUDIO_VOL_DEFAULT;
+        nvs_spk_volume_load(&vol);
+        board_audio_set_volume(vol);
+        ESP_LOGI(TAG, "speaker volume %u (step %d)", (unsigned)vol, BOARD_AUDIO_VOL_STEP);
+    }
     board_buttons_init();
     esp_wifi_set_ps(WIFI_PS_NONE); /* modem sleep adds RX jitter -> audio gaps */
     {
@@ -483,5 +529,6 @@ void satellites_app_start(const satellites_config_t *cfg) {
     board_set_led_mode(LED_IDLE);
     xTaskCreate(mic_stream_task, "mic", 4096, NULL, 5, NULL);
     xTaskCreate(ptt_task, "ptt", 3072, NULL, 4, NULL);
+    xTaskCreate(volume_task, "vol", 4096, NULL, 4, NULL);
     xTaskCreate(heartbeat_task, "hb", 3072, NULL, 3, NULL);
 }
