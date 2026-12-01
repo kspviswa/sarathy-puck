@@ -1,119 +1,111 @@
-# Sarathy Puck — Waveshare ESP32-S3 satellites firmware
+# Sarathy Puck
 
-Custom ESP-IDF firmware for the **Waveshare ESP32-S3 AI Smart Speaker** board. Each puck is a voice edge node that joins your LAN, opens a long-lived **WebSocket** to the **Sarathy backend** (satellites voice service), streams uplink speech as PCM, and plays downlink TTS audio. Local **wake word** and **push-to-talk (PTT)** both enter the same capture path on the device.
-
-This repository holds the firmware project, host tooling, a protocol mock server, and a backup of the vendor flash image.
+Custom firmware for the **Waveshare ESP32-S3 AI Smart Speaker**: a LAN voice **puck** that talks to the **Sarathy** backend over WebSocket—wake word, push-to-talk, streaming mic uplink, and TTS playback.
 
 ---
 
-## Role in the Sarathy stack
+## See it work
+
+**[▶ Watch the demo on YouTube](https://www.youtube.com/watch?v=qJJZcjitJ-8)**
+
+[![Sarathy puck demo video](https://img.youtube.com/vi/qJJZcjitJ-8/hqdefault.jpg)](https://www.youtube.com/watch?v=qJJZcjitJ-8)
+
+---
+
+## What this is
+
+| | |
+|--|--|
+| **Hardware** | Round ESP32-S3 speaker dev kit (mic array, ES8311 DAC, RGB ring, three user keys). |
+| **This repo** | ESP-IDF firmware + tooling—not the Sarathy server itself. |
+| **Backend** | Your **satellites** service, e.g. `ws://192.168.0.18:18790/satellites/ws?device_id=puck1`. |
+| **In one line** | The puck captures speech when you say **hey sarathy** or hold **KEY1**, sends PCM to Sarathy, plays the reply. |
+
+The repo also includes a **mock WebSocket server**, host scripts, wake-word models, and notes from bring-up (`task.md`).
+
+---
+
+## How it works (high level)
+
+```mermaid
+flowchart LR
+  subgraph You
+    W["Say hey_sarathy"]
+    P["Hold KEY1 PTT"]
+    V["KEY2 / KEY3 volume"]
+  end
+
+  subgraph Puck["Puck on Wi‑Fi"]
+    LISTEN["listen.start → mic PCM"]
+    PLAY["Play TTS PCM"]
+  end
+
+  subgraph Sarathy["Sarathy backend"]
+    AI["STT · dialog · TTS"]
+  end
+
+  W --> LISTEN
+  P --> LISTEN
+  LISTEN -->|16 kHz binary| AI
+  AI -->|JSON + 24 kHz PCM| PLAY
+  V -.->|local only| Puck
+```
+
+1. **Provision once** — join home Wi‑Fi and set server URL via captive portal (`http://192.168.4.1`).
+2. **Stay connected** — WebSocket + `device.hello` → `hello.ok`; ring **green** when idle.
+3. **Talk** — wake or PTT → `listen.start` → stream audio → `listen.stop`.
+4. **Hear reply** — server sends `tts.sentence` + PCM; ring **green pulse** while speaking.
+5. **Volume** — **KEY2** / **KEY3** adjust speaker level (saved in NVS, audible beep per step).
+
+**LED cheat sheet:** orange = setup · green = ready · red = listening · blue = thinking/reconnect · green pulse = speaking.
+
+---
+
+## Quick start
+
+```bash
+./scripts/bootstrap.sh          # once
+source scripts/env.sh
+./scripts/flash-satellites.sh   # build, flash, monitor
+```
+
+- USB port: `/dev/cu.usbmodem1101` (override `ESPPORT`).
+- First boot without Wi‑Fi: connect to AP **`Satellites-XXXX`**, open **`http://192.168.4.1`**, save SSID + Sarathy host/port/`puck1`.
+
+---
+
+## Deep dive
+
+Technical detail for firmware, protocol, and backend integration.
+
+| Section | Contents |
+|---------|----------|
+| [Architecture](#architecture) | Tasks, components, Sarathy stack roles |
+| [Physical controls](#physical-controls-firmware-mapping) | Waveshare pinout, KEY1–3, PTT, volume |
+| [Provisioning](#boot-and-provisioning) | NVS, portal, defaults |
+| [Voice protocol](#satellites-voice-protocol-device--sarathy) | WebSocket JSON + PCM contract |
+| [Call sequences](#end-to-end-call-sequences) | Wake, PTT, VAD |
+| [Audio pipeline](#audio-pipeline) | 24 kHz I²S, 16 kHz uplink, playback buffer |
+| [Wake word](#wake-word-microwakeword) | `hey_sarathy` / TFLite Micro |
+| [LED semantics](#led-ring-semantics) | Ring colours |
+| [Backend checklist](#integration-checklist-for-sarathy-backend-engineers) | What Sarathy must implement |
+| [Security](#security-model) | Trust boundaries, token, privacy |
+| [Build & repo](#repository-layout) | Layout, vendor diff |
+| [References](#license-and-references) | Links, support |
+
+---
+
+## Architecture
+
+### Role in the Sarathy stack
 
 | Layer | Responsibility |
 |--------|----------------|
-| **Sarathy backend** | Session hub at `ws://<host>:<port>/satellites/ws?device_id=<id>[&token=...]`. Runs STT/LLM/TTS (or your pipeline), drives `state` / `stt.*` / `tts.*`, sends reply PCM. |
-| **This firmware** | Wi‑Fi + provisioning, WebSocket client, mic capture at **16 kHz**, speaker playback at **server-announced sample rate** (typically 24 kHz), LED ring, on-device **hey_sarathy** wake word, optional PTT button. |
-| **Host repo tools** | Project-local ESP-IDF, `mock_satellites.py` for offline protocol checks, `sim_device.py`, flash/monitor scripts. |
+| **Sarathy backend** | Session hub at `ws://<host>:<port>/satellites/ws?device_id=<id>[&token=...]`. Runs STT/LLM/TTS, drives `state` / `stt.*` / `tts.*`, sends reply PCM. |
+| **This firmware** | Wi‑Fi + provisioning, WebSocket client, **16 kHz** uplink, **server-announced** TTS rate, LED ring, **hey_sarathy**, **PTT**, **local volume**. |
+| **Host repo tools** | Project-local ESP-IDF, `mock_satellites.py`, `sim_device.py`, flash/monitor scripts. |
 
-Production pucks are configured for a backend such as:
-
-`ws://192.168.0.18:18790/satellites/ws?device_id=puck1`
-
-Credentials and server host live in **NVS**, set once via the onboard captive portal.
-
----
-
-## Hardware (verified target)
-
-- **MCU:** ESP32-S3, 16 MB flash, 8 MB **octal** PPSRAM (required in Kconfig).
-- **Mics:** ES7210 @ I²C `0x40`, dual-mic array; firmware uses one channel.
-- **Speaker:** ES8311 DAC @ `0x18`, NS4150 PA enable via **TCA9555** @ `0x20` (EXIO8 / port1 bit0).
-- **User input:** **BOOT** (GPIO0 — provisioning + flash), three TCA9555 keys (one used for PTT), **RESET**.
-- **UI:** 7× WS2812 ring on GPIO38 (no display).
-
-**I²S (shared bus):** ES7210 and ES8311 must agree on a single hardware rate — firmware runs the link at **24 kHz** and **downsamples uplink to 16 kHz** for the protocol and wake engine.
-
-### Physical controls (firmware mapping)
-
-Official pinout (buttons, **PWR** slide, **RESET**, **BOOT**, **KEY1–KEY3** on **TCA9555** **EXIO9–11**):
-
-![Waveshare ESP32-S3-AUDIO-Board — internal interfaces (buttons callout)](docs/ESP32-S3-AUDIO-Board-details-inter.jpg)
-
-*Source: [Waveshare ESP32-S3-AUDIO-Board product image](https://www.waveshare.com/img/devkit/ESP32-S3-AUDIO-Board/ESP32-S3-AUDIO-Board-details-inter.jpg). Use the diagram for physical layout; firmware mapping is in the table and mermaid below.*
-
-Along the top edge (per diagram): **PWR** → **RESET** → **BOOT** → **KEY1** → **KEY2** → **KEY3** (speaker toward bottom). **KEY1 = EXIO9** is the PTT input in this firmware.
-
-```mermaid
-flowchart TB
-  subgraph Controls["Waveshare ESP32-S3 AI Smart Speaker — controls"]
-    direction TB
-
-    subgraph Power["Power"]
-      SLIDE["⏻ Battery slide switch"]
-    end
-
-    subgraph MCU["ESP32 (direct GPIO)"]
-      RESET["RESET — momentary"]
-      BOOT["BOOT — momentary<br/>(near USB-C)"]
-    end
-
-    subgraph Round["User keys (TCA9555 @ 0x20, active low)"]
-      direction LR
-      K1["KEY1<br/>EXIO9"]
-      K2["KEY2<br/>EXIO10"]
-      K3["KEY3<br/>EXIO11"]
-    end
-  end
-
-  SLIDE --> C0["Hardware: battery path ON/OFF<br/><b>Firmware:</b> not used"]
-
-  RESET --> C1["<b>Firmware:</b> reboot MCU only<br/>No voice / Wi‑Fi action"]
-
-  BOOT --> C2["<b>At power-on, held:</b> erase Wi‑Fi NVS → setup portal<br/><b>Else:</b> unused at runtime<br/><b>Flash mode:</b> hold + reset (download)"]
-
-  K1 --> C3["<b>Firmware today:</b> PTT — hold = listen.start,<br/>release = listen.stop"]
-  K2 --> C4["<b>Firmware:</b> volume − (step 5)<br/>Beep @ new level · NVS"]
-  K3 --> C5["<b>Firmware:</b> volume + (step 5)<br/>Beep @ new level · NVS"]
-
-  style C3 fill:#2d5016,color:#fff
-  style C4 fill:#1a3d5c,color:#fff
-  style C5 fill:#1a3d5c,color:#fff
-```
-
-Only **KEY1 / EXIO9** is implemented in `firmware/satellites/main/board_buttons.c` today; **EXIO10** and **EXIO11** are documented for the volume feature.
-
-| Control (silkscreen) | Electrical (diagram) | Sarathy firmware (v0.1.0) | Planned extension |
-|----------------------|----------------------|-----------------------------|-------------------|
-| **PWR** | Battery slide | — | — |
-| **RESET** | `CHIP_PU` reset | Reboot | — |
-| **BOOT** | GPIO0 | Hold @ boot → Wi‑Fi portal; esptool flash | — |
-| **KEY1** | EXIO9 | **Push-to-talk** (hold talk) | — |
-| **KEY2** | EXIO10 | **Volume −** (step **5**, beep, NVS) | — |
-| **KEY3** | EXIO11 | **Volume +** (step **5**, beep, NVS) | — |
-
-Speaker level is **0–100** via `esp_codec_dev_set_out_vol`; change `BOARD_AUDIO_VOL_STEP` in `board_audio.h` to **10** for coarser steps. Volume is ignored during PTT/listen and server TTS playback.
-
-Wake word **hey_sarathy** needs **no button** — microphone stays hot for on-device inference only until a wake hit opens the listen window.
-
----
-
-## Repository layout
-
-```
-firmware/satellites/          ESP-IDF app (this is what you flash)
-  main/                         Board, Wi‑Fi portal, NVS, satellites_app
-  components/microwakeword/     TFLite Micro wake word (streaming inference)
-wakeword_model/               Embedded hey_sarathy .tflite + .json
-mock_satellites.py              Local WebSocket server (task.md reference)
-sim_device.py                   Protocol smoke test (no hardware)
-scripts/                        env.sh, bootstrap.sh, flash-satellites.sh
-backups/                        Vendor flash backup (not in git by default)
-tools/esp-idf, .espressif/      Project-local toolchain (after bootstrap)
-task.md                       Original bring-up specification
-```
-
----
-
-## Functional architecture
+### Functional architecture
 
 ```mermaid
 flowchart TB
@@ -125,6 +117,7 @@ flowchart TB
     SPK[board_audio ES8311]
     MWW[microwakeword TFLite]
     PTT[board_buttons Key1]
+    VOL[KEY2 / KEY3 volume]
     LED[WS2812 ring]
     PLAY[play_task + stream buffer]
 
@@ -135,6 +128,7 @@ flowchart TB
     APP --> LED
     MWW -->|wake_triggered| APP
     PTT -->|hold/release| APP
+    VOL --> SPK
     WS -->|binary TTS PCM| PLAY
     PLAY --> SPK
     MIC -->|16 kHz chunks| APP
@@ -156,12 +150,74 @@ flowchart TB
 
 | Task | Purpose |
 |------|---------|
-| `mic` | When `listen.start` is active: read **320 samples @ 16 kHz** every **20 ms**, send WebSocket **binary** frames; run wake-path **VAD** (silence end, timeouts). |
-| `ptt` | Poll TCA9555 Key1; hold = `listen.start` (no auto-silence), release = `listen.stop`. |
-| `play` | Drain TTS PCM from a **~96 KB** stream buffer into I2S; pre-buffer ~**150 ms**; mute after `tts.done` + queue empty. |
-| `hb` | `heartbeat` JSON every **20 s** while connected. |
-| `wake_arm` | After `hello.ok`, delay **3 s**, then start `microwakeword`. |
-| microwakeword | Reader + inference tasks (mel front-end + TFLite streaming model). |
+| `mic` | When listening: **320 samples @ 16 kHz** every **20 ms** to WebSocket; wake-path **VAD**. |
+| `ptt` | **KEY1** hold/release → `listen.start` / `listen.stop`. |
+| `vol` | **KEY2/KEY3** volume ± step, beep, NVS (idle only). |
+| `play` | TTS PCM from **~96 KB** buffer → I2S; pre-buffer **~150 ms**. |
+| `hb` | `heartbeat` every **20 s**. |
+| `wake_arm` | After `hello.ok`, delay **3 s**, start `microwakeword`. |
+| microwakeword | Mel front-end + streaming TFLite inference. |
+
+---
+
+## Hardware
+
+- **MCU:** ESP32-S3, 16 MB flash, 8 MB **octal** PPSRAM.
+- **Mics:** ES7210 @ `0x40`; **Speaker:** ES8311 @ `0x18`; **PA:** TCA9555 **EXIO8**.
+- **User input:** **BOOT** (GPIO0), **KEY1–3** (EXIO9–11), **RESET**, battery **PWR** slide.
+- **UI:** 7× WS2812 on GPIO38.
+
+**I²S:** single **24 kHz** bus; uplink **downsampled to 16 kHz** for protocol and wake word.
+
+### Physical controls (firmware mapping)
+
+Official pinout:
+
+![Waveshare ESP32-S3-AUDIO-Board — internal interfaces (buttons callout)](docs/ESP32-S3-AUDIO-Board-details-inter.jpg)
+
+*Source: [Waveshare product image](https://www.waveshare.com/img/devkit/ESP32-S3-AUDIO-Board/ESP32-S3-AUDIO-Board-details-inter.jpg).*
+
+Top edge: **PWR** → **RESET** → **BOOT** → **KEY1** → **KEY2** → **KEY3**.
+
+```mermaid
+flowchart TB
+  subgraph Round["User keys (TCA9555, active low)"]
+    direction LR
+    K1["KEY1 EXIO9"]
+    K2["KEY2 EXIO10"]
+    K3["KEY3 EXIO11"]
+  end
+  K1 --> C3["PTT — hold talk"]
+  K2 --> C4["Volume − (step 5, beep, NVS)"]
+  K3 --> C5["Volume + (step 5, beep, NVS)"]
+```
+
+| Control | Electrical | Firmware |
+|---------|------------|----------|
+| **PWR** | Battery slide | — |
+| **RESET** | Chip reset | Reboot |
+| **BOOT** | GPIO0 | Hold @ boot → Wi‑Fi portal; flash download |
+| **KEY1** | EXIO9 | **PTT** |
+| **KEY2** | EXIO10 | **Volume −** |
+| **KEY3** | EXIO11 | **Volume +** |
+
+Speaker **0–100** via ES8311; step in `BOARD_AUDIO_VOL_STEP` (`board_audio.h`, default **5**). Wake word needs **no button**.
+
+---
+
+## Repository layout
+
+```
+firmware/satellites/          ESP-IDF app (flash this)
+  main/                         board, Wi‑Fi, NVS, satellites_app
+  components/microwakeword/     TFLite wake word
+wakeword_model/               hey_sarathy assets
+mock_satellites.py              Local protocol mock
+sim_device.py                   Protocol test (no HW)
+scripts/                        env.sh, flash-satellites.sh
+docs/                           Waveshare pinout image
+task.md                       Original bring-up spec
+```
 
 ---
 
@@ -173,69 +229,52 @@ sequenceDiagram
   participant FW as Firmware
   participant NVS
   participant AP as SoftAP portal
-  participant LAN as Home Wi‑Fi
   participant Sar as Sarathy backend
 
-  User->>FW: Power on (hold BOOT = clear Wi‑Fi only)
-  FW->>NVS: Load wifi + srv_host + device_id + token
-  alt No Wi‑Fi in NVS
+  User->>FW: Power on
+  FW->>NVS: Load wifi + server + device_id
+  alt No Wi‑Fi
     FW->>AP: Satellites-XXXX @ 192.168.4.1
-    User->>AP: HTTP form (SSID, server, puck1, …)
-    AP->>NVS: Save and reboot
+    User->>AP: Portal form → save
   end
-  FW->>LAN: STA connect
-  FW->>Sar: WebSocket connect
-  FW->>Sar: device.hello
-  Sar->>FW: hello.ok (TTS sample_rate, …)
-  Note over FW: Arm wake engine after delay
+  FW->>Sar: WebSocket + device.hello
+  Sar->>FW: hello.ok
 ```
 
-- **Portal:** `http://192.168.4.1` while AP `Satellites-<suffix>` is up.
-- **Defaults** (if keys missing): host `192.168.0.18`, port `18790`, `device_id` `puck1`, no token.
-- **Migration:** old mock lab values (`192.168.0.56` / `18792`, MAC-style ids, `dev-token`) are rewritten to the Sarathy defaults on boot.
-- **Wi‑Fi power save** is disabled (`WIFI_PS_NONE`) to reduce audio gaps during TTS.
+- **Portal:** `http://192.168.4.1`.
+- **Defaults:** `192.168.0.18:18790`, `device_id=puck1`, token optional.
+- **BOOT @ power-on:** clear Wi‑Fi only → portal again.
+- **`WIFI_PS_NONE`** for stable streaming audio.
 
 ---
 
 ## Satellites voice protocol (device ↔ Sarathy)
 
-One WebSocket per device. **Text** = single JSON object (UTF-8). **Binary** = PCM s16le mono; meaning follows the latest JSON (uplink vs downlink).
+**URL:** `ws://<host>:<port>/satellites/ws?device_id=<id>[&token=...]`
 
-**URL**
-
-```
-ws://<host>:<port>/satellites/ws?device_id=<id>
-ws://<host>:<port>/satellites/ws?device_id=<id>&token=<token>   # if required
-```
+Text = JSON; binary = PCM s16le mono.
 
 ### Device → server
 
-| `type` | When | Payload notes |
-|--------|------|----------------|
-| `device.hello` | First frame after connect | `device_id`, `fw_version`, `capabilities` [`audio.in`, `audio.out`, `led.ring`], `mic_sample_rate`: **16000** |
-| `listen.start` | Wake or PTT pressed | `{}` |
-| *(binary)* | Between start/stop | **16 kHz**, mono, s16le, **~20 ms** frames (320 samples) |
-| `listen.stop` | VAD / PTT release / 30 s cap | `{}` |
-| `heartbeat` | Every 20 s | `{}` |
+| `type` | Notes |
+|--------|--------|
+| `device.hello` | First frame: `device_id`, `fw_version`, caps, `mic_sample_rate`: **16000** |
+| `listen.start` | Wake or PTT |
+| *(binary)* | **16 kHz**, ~20 ms frames, only while listening |
+| `listen.stop` | End utterance (VAD, PTT release, or 30 s) |
+| `heartbeat` | Every 20 s |
 
 ### Server → device (handled in firmware)
 
-| `type` | Firmware action |
-|--------|------------------|
-| `hello.ok` | Parse `tts.sample_rate`, configure DAC; schedule wake engine. |
-| `state` | `thinking` / `speaking` / `idle` → LED; **ignore** server `listening` while not capturing locally. |
-| `tts.sentence` | Unmute speaker, set rate if present, accept following binary PCM. |
-| *(binary)* | Enqueue to `play_task` (only after `tts.sentence`). |
-| `tts.done` | Mark stream end; mute when buffer drains. |
+| `type` | Action |
+|--------|--------|
+| `hello.ok` | TTS sample rate; arm wake engine |
+| `state` | LED (`thinking` / `speaking` / `idle`) |
+| `tts.sentence` | Unmute; accept following binary |
+| *(binary)* | Enqueue to `play_task` |
+| `tts.done` | Drain buffer; mute |
 
-Other message types from the spec (`stt.partial`, `stt.final`, `tts.sentence_end`, `error`, …) are valid on the wire for the backend but are **not** required for playback on the puck beyond the sequence above.
-
-**Rules implemented**
-
-- Max utterance **30 s**.
-- TTS rate from `hello.ok` / `tts.sentence`, not hardcoded.
-- WebSocket client reconnects (library backoff); token preserved in NVS.
-- Opcodes: firmware masks `op_code & 0x0F` so FIN+text (`0x81`) parses correctly.
+Max utterance **30 s**; TTS rate from server; WebSocket text opcodes masked with `& 0x0F`.
 
 ---
 
@@ -248,285 +287,103 @@ sequenceDiagram
   participant MWW as microwakeword
   participant APP as satellites_app
   participant WS as WebSocket
-  participant Sar as Sarathy backend
+  participant Sar as Sarathy
 
-  MWW->>APP: wake_triggered() (hey_sarathy)
-  APP->>APP: Pause wake engine, LED listening
+  MWW->>APP: hey_sarathy
   APP->>WS: listen.start
-  loop Every 20 ms
-    APP->>WS: binary PCM 16 kHz
-    APP->>APP: VAD (see below)
+  loop PCM 16 kHz
+    APP->>WS: binary
   end
   APP->>WS: listen.stop
-  Sar->>WS: state thinking
-  Sar->>WS: stt.final (optional)
-  Sar->>WS: state speaking, tts.sentence
-  Sar->>WS: binary PCM 24 kHz
-  Sar->>WS: tts.done, state idle
-  APP->>APP: Resume wake after cooldown
+  Sar->>WS: tts.sentence + PCM
 ```
 
-**Wake-path VAD (post–wake-word)**
-
-After `listen.start` from wake:
-
-1. **700 ms grace** — ignore energy (wake-phrase tail).
-2. Speech when mean \|sample\| ≥ **900** (`SPEECH_ABS_MEAN`).
-3. End when **800 ms** of silence (mean < **600**) after speech was seen.
-4. If no speech within **5 s**, auto `listen.stop`.
-5. **2.5 s** cooldown before another wake detection.
+**Wake VAD:** 700 ms grace after wake → speech threshold → **800 ms** silence to stop (or **5 s** no speech timeout).
 
 ### PTT path
 
-```mermaid
-sequenceDiagram
-  participant Key as User key (TCA9555)
-  participant APP as satellites_app
-  participant WS as WebSocket
-
-  Key->>APP: Key down (debounced)
-  APP->>WS: listen.start
-  loop While held
-    APP->>WS: binary PCM
-  end
-  Key->>APP: Key up
-  APP->>WS: listen.stop
-```
-
-PTT does **not** use silence-based stop; only release or the 30 s limit.
+Hold **KEY1** → `listen.start`; release → `listen.stop` (no silence auto-stop).
 
 ---
 
-## Audio pipeline (the “mic thingy”)
+## Audio pipeline
 
 ```mermaid
 flowchart LR
-  subgraph HW["Hardware 24 kHz I2S TDM"]
-    ES7210[ES7210 4-ch TDM in]
-    ES8311[ES8311 DAC out]
-  end
-
-  subgraph Uplink["Uplink to Sarathy"]
-    READ[esp_codec_dev_read]
-    DS[3-tap LPF + 24→16 k decimate]
-    G4[Software gain ×4]
-    WSOUT[WS binary 16 kHz]
-  end
-
-  subgraph Wake["Wake word"]
-    MEL[microfrontend mel]
-    TFL[TFLite streaming model]
-  end
-
-  subgraph Downlink["TTS playback"]
-    SB[96 KiB stream buffer]
-    PRIME[Pre-buffer 150 ms]
-    WRITE[esp_codec_dev_write]
-  end
-
-  ES7210 --> READ --> DS --> G4
-  G4 --> WSOUT
-  G4 --> MEL --> TFL
-  SB --> PRIME --> WRITE --> ES8311
+  ES7210[ES7210 24 kHz] --> DS[→ 16 kHz + gain]
+  DS --> WSOUT[WebSocket uplink]
+  DS --> MWW[microWakeWord]
+  WSIN[TTS PCM] --> BUF[stream buffer] --> ES8311[ES8311 out]
 ```
 
-Design points:
-
-- **Single I²S clock domain at 24 kHz** — required for ES7210 + ES8311 coexistence (pattern from Waveshare/xiaozhi board support).
-- **Uplink contract is 16 kHz** — downsample in `board_audio_read_pcm()` with **~30 dB** codec gain + **×4** software gain for usable STT levels.
-- **Mutex** on mic reads so wake inference and `mic` task do not stomp ES7210.
-- **Playback** decouples WebSocket RX from I2S via `play_task` to absorb Wi‑Fi jitter; logs **PCM gap** warnings; keeps **16-bit alignment** across fragmented WS frames.
-- Speaker **muted** when idle; unmute on `tts.sentence`.
+Shared **24 kHz** I²S; mic mutex; playback decoupled from Wi‑Fi RX; speaker muted unless TTS or volume beep.
 
 ---
 
 ## Wake word (microWakeWord)
 
-- **Model:** `hey_sarathy` — assets in `wakeword_model/` (embedded `.tflite` + `.json` in the `microwakeword` component).
-- **Runtime:** TensorFlow Lite Micro + vendored **microfrontend** mel pipeline (not ESP-SR / WakeNet).
-- **Inference:** Streaming windows; parameters (`probability_cutoff`, `sliding_window_size`, arena size, step ms) from embedded JSON.
-- **Lifecycle:** Started only after **`hello.ok`** (+ 3 s arm delay). **Paused** during `listen.start` … `listen.stop`. Resumed after **2.5 s** timer (`schedule_wake_resume`).
-- **Detection callback:** `wake_triggered()` → same `start_listen(true)` as protocol expects.
+- Model **hey_sarathy** in `wakeword_model/` (embedded in `microwakeword` component).
+- TFLite Micro + vendored mel frontend (not ESP-SR WakeNet).
+- Starts after **`hello.ok`** (+ 3 s); **paused** while listening; **2.5 s** cooldown before re-arm.
 
 ---
 
 ## LED ring semantics
 
-| Pattern | Mode |
-|---------|------|
-| Orange pulse | Provisioning (soft AP) |
+| Pattern | Meaning |
+|---------|---------|
+| Orange pulse | Provisioning |
 | Steady green | Idle / connected |
-| Red pulse | Local listening |
+| Red pulse | Listening |
 | Blue pulse | Thinking / reconnecting |
-| Green pulse | Speaking (server TTS) |
-| Orange/red error | Error / missing server host |
-
-While the device is capturing from wake/PTT, **local** red listening takes precedence over server `state: listening`.
+| Green pulse | Speaking |
 
 ---
 
 ## Integration checklist for Sarathy backend engineers
 
-Your service should:
-
-1. Accept WebSocket upgrade on `/satellites/ws` with `device_id` (and `token` if you enforce auth).
-2. Reply to `device.hello` with `hello.ok` including **`tts.sample_rate`** (e.g. 24000) and `stt.sample_rate` 16000.
-3. On `listen.start`, treat following **binary** as **16 kHz** mono s16le until `listen.stop`.
-4. Reply with `state` transitions, then `tts.sentence` **before** any TTS binary chunks, then `tts.done`.
+1. WS on `/satellites/ws` with `device_id` (+ `token` if required).
+2. `device.hello` → `hello.ok` with `tts.sample_rate` (e.g. 24000).
+3. On `listen.start`, accept **16 kHz** binary until `listen.stop`.
+4. Reply: `state` → `tts.sentence` → PCM chunks → `tts.done`.
 5. Tolerate `heartbeat` every 20 s.
 
-**Not implemented on device (server-only or future):**
+**Device-only (not on wire):** speaker volume via **KEY2/KEY3** and NVS `spk_vol`. No server volume command in v0.1.0.
 
-- Volume commands over WebSocket — playback level is fixed in codec (~65/100) unless you attenuate PCM server-side or extend the protocol.
-- `stt.partial` display, OTA, Opus, BLE provisioning.
-
-Reference mock: `python mock_satellites.py` (port **18792**, optional `dev-token`) implements the happy-path reply (including a test tone) for bench testing.
+Mock: `python mock_satellites.py` (port **18792**, optional `dev-token`).
 
 ---
 
 ## Security model
 
-Security is **split by design**: the puck is a **LAN edge client** with **minimal secrets on flash**, **gated uplink**, and **server-side authorization**. Sarathy is expected to enforce identity, session policy, and (in production) transport protection. The firmware bakes in **where secrets live**, **when audio leaves the device**, and **how the backend identifies the puck**—not a full zero-trust stack on its own.
+**Split trust:** puck = LAN edge client; **Sarathy** enforces `device_id` + optional **`token`** on WebSocket connect; secrets in **NVS** (`sat_cfg`); uplink only between **`listen.start`** / **`listen.stop`**; wake word **on-device**.
 
-### Trust boundaries
+| Topic | v0.1.0 behaviour |
+|--------|------------------|
+| Transport | **`ws://`** on LAN (no `wss` in firmware yet) |
+| Provisioning | Open soft AP + HTTP portal (setup window only) |
+| Token | Optional query param; stored in NVS |
+| Privacy | No mic stream except explicit listen window |
 
 ```mermaid
-flowchart TB
-  subgraph Physical["Physical trust"]
-    USB[USB flash / serial]
-    BOOT[BOOT at power-on]
-  end
-
-  subgraph Provision["Provisioning window (high risk)"]
-    AP[Open SoftAP Satellites-XXXX]
-    HTTP[HTTP portal 192.168.4.1]
-    AP --> HTTP
-  end
-
-  subgraph Device["Puck (NVS partition sat_cfg)"]
-    WIFI_SEC[Wi‑Fi PSK]
-    TOK[Optional WS token]
-    META[Server host, device_id]
-  end
-
-  subgraph LAN["Home / office LAN"]
-    WS_PLAIN[WebSocket ws:// PCM + JSON]
-  end
-
-  subgraph Sarathy["Sarathy backend (policy enforcement)"]
-    AUTH[device_id + token gate]
-    SESS[Session + STT/TTS pipeline]
-  end
-
-  BOOT -->|clear Wi‑Fi only| Device
-  HTTP -->|one-time write| Device
-  Device --> WS_PLAIN
-  WS_PLAIN --> AUTH --> SESS
+flowchart LR
+  Puck[NVS + puck] -->|ws JSON/PCM| GW[Sarathy gateway]
+  GW --> AUTH[device_id + token]
+  AUTH --> PIPE[STT / TTS]
 ```
 
-| Zone | Trust assumption |
-|------|------------------|
-| **Provisioning AP** | Anyone in RF range can join **open** Wi‑Fi and POST credentials to the portal. Treat this as a **short, intentional exposure** during setup only. |
-| **Home LAN** | Firmware uses **`ws://`** (no TLS in-tree). Confidentiality and integrity on the wire depend on **network isolation** or on **`wss://`** support added later (URI + certs). |
-| **Sarathy backend** | **Authoritative** for “is this `device_id` allowed?” and “is this `token` valid?”. Rejects unknown clients before audio is processed. |
-| **Physical possession** | USB/JTAG allows flash read and NVS inspection on an unsecured bench; not mitigated in v1 (no flash encryption / secure boot in app scope). |
-
-### Identity and authentication (baked into the protocol)
-
-1. **`device_id`** — stable logical identity (e.g. `puck1`). Sent in the WebSocket query string and again in `device.hello`. Backend should **bind sessions to this id** and reject duplicate or unknown ids per your policy.
-
-2. **Optional `token`** — if set in NVS, firmware appends `&token=<value>` to the WebSocket URL only (never logged in `device.hello` JSON). Empty token **erases** the NVS key so old lab tokens do not linger. Sarathy should validate the token **at connection time** (mock closes with **4401** on mismatch).
-
-3. **`device.hello`** — capability advertisement (`audio.in`, `audio.out`, `led.ring`) and `fw_version`; useful for auditing and feature gating, not a cryptographic attestation.
-
-**Shared secret model:** one token per puck (or per tenant) in NVS is a **bearer credential**. Rotation = update via portal or NVS and redeploy server allowlist.
-
-### Credential storage (device)
-
-| Secret | Storage | Notes |
-|--------|---------|--------|
-| Wi‑Fi SSID / PSK | NVS `sat_cfg` | Written only through the portal; STA uses **WPA2-PSK**. |
-| WebSocket token | NVS `token` | Optional; omitted from URL when blank. |
-| Server host / port / `device_id` | NVS | Not secret; prevent misconfiguration via migration from old mock hosts. |
-
-Secrets are **not** in the git repo. The captive portal form uses `type=password` for Wi‑Fi only on the HTML side; submission is still **cleartext HTTP** on the open AP—do not provision in untrusted public spaces.
-
-**BOOT held at power-on** clears **Wi‑Fi keys only** (forces portal); it does **not** wipe server token or `device_id`, so a user can re-home Wi‑Fi without re-typing Sarathy pairing unless you change that policy.
-
-### Privacy and audio exposure
-
-Security for voice is **behavioral**, not encrypted-at-rest on the device:
-
-- **Wake word** runs **entirely on-device** (TFLite). No uplink until `wake_triggered()` → `listen.start`.
-- **PTT** uplink starts only on key hold after the user action.
-- **Binary PCM** is sent **only** between `listen.start` and `listen.stop` (max **30 s** per utterance).
-- **Downlink** PCM is played when announced by `tts.sentence`; firmware drops binary frames that arrive without that guard.
-
-This limits accidental “always-on streaming” to the explicit listen window—backend should still treat stored audio under your data-retention rules.
-
-### Transport and network
-
-- Current builds connect with **`esp_websocket_client`** to a plain **`ws://`** URI. On a shared LAN, JSON and PCM are **visible to any host that can capture traffic**. Mitigations: VLAN, private SSID, VPN tailnet, or future **`wss://`** with server TLS and (if needed) certificate pinning in firmware.
-- **`WIFI_PS_NONE`** trades power for predictable audio; it does not affect auth but reduces “silent disconnect” attacks on long sessions.
-- WebSocket **reconnect** reuses NVS token and `device_id`; backend should treat reconnect as **new session** or resume via `hello.ok` / `session_id` per your policy.
-
-### Sarathy backend responsibilities (architecture)
-
-Recommended enforcement layered **on top of** the puck behaviour:
-
-| Control | Where |
-|---------|--------|
-| Validate `device_id` + `token` on WS handshake | Gateway / satellites service |
-| Rate-limit connections and heartbeats per id | Server |
-| Authorize which ids may send `listen.start` | Server session state machine |
-| TLS termination (`wss`) | Reverse proxy or native WS server |
-| Audit logging of `device.hello` + IP | Server |
-| Token issuance & rotation | Your admin / provisioning system (not the puck) |
-
-The puck does **not** implement `error` with `recoverable: false` halt logic from the full `task.md` spec yet; fatal server-driven lockout would be a small firmware addition if required.
-
-### Mock / lab vs production
-
-| | **mock_satellites.py** | **Production Sarathy** |
-|--|------------------------|-------------------------|
-| Token | Hard-coded `dev-token` | Your secret per puck or tenant |
-| Transport | Local, often HTTP/WS | Prefer TLS or trusted LAN |
-| Purpose | Pipeline test | Policy + privacy commitments |
-
-Firmware **migrates** away from mock host/port/token defaults so a flashed puck does not keep calling a dev server by accident—a **supply-chain / misconfiguration** guard, not cryptographic proof.
-
-### Explicitly out of scope (v1 firmware)
-
-- TLS / `wss://`, cert store, pinning
-- Secure Boot, flash encryption, encrypted NVS
-- OTA signature verify
-- BLE provisioning, pairing codes on the portal AP
-- Per-message signing or JWT inside JSON frames
-
-Those can be layered later; the current architecture leaves **auth at the WebSocket edge** and **secrets in NVS** so Sarathy can own policy without reflashing for every password rotation (token/host via portal).
+Backend should rate-limit, audit `device.hello`, and prefer **TLS** termination on the server. Full threat notes (flash encryption, OTA, etc.) remain **out of scope** for v1—see prior design intent in `task.md`.
 
 ---
 
 ## Build, flash, monitor
 
-All tooling is **project-local** (no `~/esp` requirement):
-
 ```bash
-# Once
-./scripts/bootstrap.sh
-
-# Each shell
 source scripts/env.sh
-./scripts/flash-satellites.sh    # build + flash + monitor
-# or
-./scripts/monitor-satellites.sh
+./scripts/flash-satellites.sh
 ```
 
-Default port: `/dev/cu.usbmodem1101` (USB-JTAG). Override with `ESPPORT=...`.
-
-**Serial:** 115200 baud. Boot line reports compile time and ELF SHA256.
-
-**Vendor restore:** use `backups/waveshare-vendor-backup.bin` with `esptool write_flash` only after verifying SHA/size (see `task.md`).
+Serial **115200**; vendor backup restore per `task.md` / `backups/`.
 
 ---
 
@@ -534,19 +391,18 @@ Default port: `/dev/cu.usbmodem1101` (USB-JTAG). Override with `ESPPORT=...`.
 
 | Area | Change |
 |------|--------|
-| Transport | Removed xiaozhi cloud protocol; **satellites WebSocket** only. |
-| Wake | **microWakeWord** + `hey_sarathy` instead of ESP-SR WakeNet. |
-| Triggers | Wake word **plus** TCA9555 **PTT** (task v1 was wake-only). |
-| Audio | Custom **24 kHz shared I²S**, **16 kHz uplink** resampler, mutex, buffered **TTS** path. |
-| Network | Captive **NVS portal**; Sarathy server fields; mock-to-prod **NVS migration**. |
-| UX | Opcode fix for WebSocket text; ignore server listening state during local capture; wake arm after `hello.ok`; tail grace VAD. |
+| Transport | **satellites WebSocket** (not xiaozhi cloud) |
+| Wake | **microWakeWord** `hey_sarathy` |
+| Input | Wake + **PTT** + **volume keys** |
+| Audio | 24 kHz shared I²S, buffered TTS, 16 kHz uplink |
 
 ---
 
 ## License and references
 
-- Board documentation: [Waveshare ESP32-S3 Audio Board / AI Speaker](https://www.waveshare.com/) (ESP-IDF pin map).
-- Protocol spec: `task.md` §6 (frozen baseline; firmware extends behaviour where noted above).
-- Wake word approach: ESPHome **micro_wake_word** / microWakeWord streaming models (vendored inference only).
+- **Demo:** [YouTube — Sarathy puck](https://www.youtube.com/watch?v=qJJZcjitJ-8)
+- **Board:** [Waveshare ESP32-S3 Audio / AI Speaker](https://www.waveshare.com/)
+- **Protocol:** `task.md` §6 (baseline)
+- **Wake word:** microWakeWord / ESPHome-style streaming (vendored in-tree)
 
-For issues with a specific puck, capture serial logs from `listen.start` through `tts.done` and note `device_id` and backend URL from the portal or NVS.
+For debugging: serial log from `listen.start` through `tts.done`, plus `device_id` and server URL from NVS/portal.
