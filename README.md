@@ -322,6 +322,129 @@ Reference mock: `python mock_satellites.py` (port **18792**, optional `dev-token
 
 ---
 
+## Security model
+
+Security is **split by design**: the puck is a **LAN edge client** with **minimal secrets on flash**, **gated uplink**, and **server-side authorization**. Sarathy is expected to enforce identity, session policy, and (in production) transport protection. The firmware bakes in **where secrets live**, **when audio leaves the device**, and **how the backend identifies the puck**—not a full zero-trust stack on its own.
+
+### Trust boundaries
+
+```mermaid
+flowchart TB
+  subgraph Physical["Physical trust"]
+    USB[USB flash / serial]
+    BOOT[BOOT at power-on]
+  end
+
+  subgraph Provision["Provisioning window (high risk)"]
+    AP[Open SoftAP Satellites-XXXX]
+    HTTP[HTTP portal 192.168.4.1]
+    AP --> HTTP
+  end
+
+  subgraph Device["Puck (NVS partition sat_cfg)"]
+    WIFI_SEC[Wi‑Fi PSK]
+    TOK[Optional WS token]
+    META[Server host, device_id]
+  end
+
+  subgraph LAN["Home / office LAN"]
+    WS_PLAIN[WebSocket ws:// PCM + JSON]
+  end
+
+  subgraph Sarathy["Sarathy backend (policy enforcement)"]
+    AUTH[device_id + token gate]
+    SESS[Session + STT/TTS pipeline]
+  end
+
+  BOOT -->|clear Wi‑Fi only| Device
+  HTTP -->|one-time write| Device
+  Device --> WS_PLAIN
+  WS_PLAIN --> AUTH --> SESS
+```
+
+| Zone | Trust assumption |
+|------|------------------|
+| **Provisioning AP** | Anyone in RF range can join **open** Wi‑Fi and POST credentials to the portal. Treat this as a **short, intentional exposure** during setup only. |
+| **Home LAN** | Firmware uses **`ws://`** (no TLS in-tree). Confidentiality and integrity on the wire depend on **network isolation** or on **`wss://`** support added later (URI + certs). |
+| **Sarathy backend** | **Authoritative** for “is this `device_id` allowed?” and “is this `token` valid?”. Rejects unknown clients before audio is processed. |
+| **Physical possession** | USB/JTAG allows flash read and NVS inspection on an unsecured bench; not mitigated in v1 (no flash encryption / secure boot in app scope). |
+
+### Identity and authentication (baked into the protocol)
+
+1. **`device_id`** — stable logical identity (e.g. `puck1`). Sent in the WebSocket query string and again in `device.hello`. Backend should **bind sessions to this id** and reject duplicate or unknown ids per your policy.
+
+2. **Optional `token`** — if set in NVS, firmware appends `&token=<value>` to the WebSocket URL only (never logged in `device.hello` JSON). Empty token **erases** the NVS key so old lab tokens do not linger. Sarathy should validate the token **at connection time** (mock closes with **4401** on mismatch).
+
+3. **`device.hello`** — capability advertisement (`audio.in`, `audio.out`, `led.ring`) and `fw_version`; useful for auditing and feature gating, not a cryptographic attestation.
+
+**Shared secret model:** one token per puck (or per tenant) in NVS is a **bearer credential**. Rotation = update via portal or NVS and redeploy server allowlist.
+
+### Credential storage (device)
+
+| Secret | Storage | Notes |
+|--------|---------|--------|
+| Wi‑Fi SSID / PSK | NVS `sat_cfg` | Written only through the portal; STA uses **WPA2-PSK**. |
+| WebSocket token | NVS `token` | Optional; omitted from URL when blank. |
+| Server host / port / `device_id` | NVS | Not secret; prevent misconfiguration via migration from old mock hosts. |
+
+Secrets are **not** in the git repo. The captive portal form uses `type=password` for Wi‑Fi only on the HTML side; submission is still **cleartext HTTP** on the open AP—do not provision in untrusted public spaces.
+
+**BOOT held at power-on** clears **Wi‑Fi keys only** (forces portal); it does **not** wipe server token or `device_id`, so a user can re-home Wi‑Fi without re-typing Sarathy pairing unless you change that policy.
+
+### Privacy and audio exposure
+
+Security for voice is **behavioral**, not encrypted-at-rest on the device:
+
+- **Wake word** runs **entirely on-device** (TFLite). No uplink until `wake_triggered()` → `listen.start`.
+- **PTT** uplink starts only on key hold after the user action.
+- **Binary PCM** is sent **only** between `listen.start` and `listen.stop` (max **30 s** per utterance).
+- **Downlink** PCM is played when announced by `tts.sentence`; firmware drops binary frames that arrive without that guard.
+
+This limits accidental “always-on streaming” to the explicit listen window—backend should still treat stored audio under your data-retention rules.
+
+### Transport and network
+
+- Current builds connect with **`esp_websocket_client`** to a plain **`ws://`** URI. On a shared LAN, JSON and PCM are **visible to any host that can capture traffic**. Mitigations: VLAN, private SSID, VPN tailnet, or future **`wss://`** with server TLS and (if needed) certificate pinning in firmware.
+- **`WIFI_PS_NONE`** trades power for predictable audio; it does not affect auth but reduces “silent disconnect” attacks on long sessions.
+- WebSocket **reconnect** reuses NVS token and `device_id`; backend should treat reconnect as **new session** or resume via `hello.ok` / `session_id` per your policy.
+
+### Sarathy backend responsibilities (architecture)
+
+Recommended enforcement layered **on top of** the puck behaviour:
+
+| Control | Where |
+|---------|--------|
+| Validate `device_id` + `token` on WS handshake | Gateway / satellites service |
+| Rate-limit connections and heartbeats per id | Server |
+| Authorize which ids may send `listen.start` | Server session state machine |
+| TLS termination (`wss`) | Reverse proxy or native WS server |
+| Audit logging of `device.hello` + IP | Server |
+| Token issuance & rotation | Your admin / provisioning system (not the puck) |
+
+The puck does **not** implement `error` with `recoverable: false` halt logic from the full `task.md` spec yet; fatal server-driven lockout would be a small firmware addition if required.
+
+### Mock / lab vs production
+
+| | **mock_satellites.py** | **Production Sarathy** |
+|--|------------------------|-------------------------|
+| Token | Hard-coded `dev-token` | Your secret per puck or tenant |
+| Transport | Local, often HTTP/WS | Prefer TLS or trusted LAN |
+| Purpose | Pipeline test | Policy + privacy commitments |
+
+Firmware **migrates** away from mock host/port/token defaults so a flashed puck does not keep calling a dev server by accident—a **supply-chain / misconfiguration** guard, not cryptographic proof.
+
+### Explicitly out of scope (v1 firmware)
+
+- TLS / `wss://`, cert store, pinning
+- Secure Boot, flash encryption, encrypted NVS
+- OTA signature verify
+- BLE provisioning, pairing codes on the portal AP
+- Per-message signing or JWT inside JSON frames
+
+Those can be layered later; the current architecture leaves **auth at the WebSocket edge** and **secrets in NVS** so Sarathy can own policy without reflashing for every password rotation (token/host via portal).
+
+---
+
 ## Build, flash, monitor
 
 All tooling is **project-local** (no `~/esp` requirement):
