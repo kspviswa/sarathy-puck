@@ -32,6 +32,71 @@ Credentials and server host live in **NVS**, set once via the onboard captive po
 
 **I²S (shared bus):** ES7210 and ES8311 must agree on a single hardware rate — firmware runs the link at **24 kHz** and **downsamples uplink to 16 kHz** for the protocol and wake engine.
 
+### Physical controls (firmware mapping)
+
+Waveshare boards expose **RESET**, **BOOT** (ESP32 GPIO0), a **battery power slide**, and **three round user keys** on the **TCA9555** I/O expander. Silkscreen may say Key1–Key3; **left-to-right order on the PCB can differ by batch**—below we map **logical Key1–Key3** (as in `board_buttons.c`) to behaviour. On our bench unit, **Key1 (EXIO9)** matched the **farthest** round key for PTT.
+
+```mermaid
+flowchart TB
+  subgraph Controls["Waveshare ESP32-S3 AI Smart Speaker — controls"]
+    direction TB
+
+    subgraph Power["Power"]
+      SLIDE["⏻ Battery slide switch"]
+    end
+
+    subgraph MCU["ESP32 (direct GPIO)"]
+      RESET["RESET — momentary"]
+      BOOT["BOOT — momentary<br/>(near USB-C)"]
+    end
+
+    subgraph Round["User keys (TCA9555 @ 0x20, active low)"]
+      direction LR
+      K1["Key1<br/>EXIO9 · port1 bit1"]
+      K2["Key2<br/>port1 bit2*"]
+      K3["Key3<br/>port1 bit3*"]
+    end
+  end
+
+  SLIDE --> C0["Hardware: battery path ON/OFF<br/><b>Firmware:</b> not used"]
+
+  RESET --> C1["<b>Firmware:</b> reboot MCU only<br/>No voice / Wi‑Fi action"]
+
+  BOOT --> C2["<b>At power-on, held:</b> erase Wi‑Fi NVS → setup portal<br/><b>Else:</b> unused at runtime<br/><b>Flash mode:</b> hold + reset (download)"]
+
+  K1 --> C3["<b>Firmware today:</b> PTT — hold = listen.start,<br/>release = listen.stop"]
+  K2 --> C4["<b>Firmware today:</b> no op<br/><b>Planned:</b> volume down"]
+  K3 --> C5["<b>Firmware today:</b> no op<br/><b>Planned:</b> volume up"]
+
+  style C3 fill:#2d5016,color:#fff
+  style C4 fill:#333,color:#aaa
+  style C5 fill:#333,color:#aaa
+```
+
+`*` Key2/Key3 **port bits are placeholders** until confirmed against Waveshare schematics; only **Key1** is wired in `firmware/satellites/main/board_buttons.c` today.
+
+| Control | Electrical | Sarathy firmware (v0.1.0) | Planned extension |
+|---------|------------|-----------------------------|-------------------|
+| Battery slide | Mechanical power | — | — |
+| **RESET** | ESP reset | Reboot | — |
+| **BOOT** | GPIO0 | Hold @ boot → Wi‑Fi portal; esptool flash | — |
+| **Key1** | TCA9555 EXIO9 | **Push-to-talk** (hold talk) | — |
+| **Key2** | TCA9555 TBD | — | **Volume −** (local `esp_codec_dev_set_out_vol`) |
+| **Key3** | TCA9555 TBD | — | **Volume +** |
+
+To extend this diagram when volume lands: fill in the confirmed Key2/Key3 bits in `board_buttons.c`, change the **Planned** callouts to live behaviour, and add optional **NVS persistence** for level in the Key2/Key3 callout boxes.
+
+**ASCII sketch (not to scale)**
+
+```
+  [ Battery slide ]    [RESET]  [BOOT]     ( ● )    ( ● )    ( ● )
+      power only          |        |         Key3     Key2     Key1
+                          |        |       (future)  (future)   PTT
+                          +--------+ USB-C side of board
+```
+
+Wake word **hey_sarathy** needs **no button** — microphone stays hot for on-device inference only until a wake hit opens the listen window.
+
 ---
 
 ## Repository layout
