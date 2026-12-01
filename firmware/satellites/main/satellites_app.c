@@ -403,7 +403,7 @@ static void mic_stream_task(void *arg) {
     }
 }
 
-static void apply_volume_delta(int delta) {
+static void apply_volume_delta(int delta, bool beep_feedback) {
     int v = (int)board_audio_get_volume() + delta;
     if (v < BOARD_AUDIO_VOL_MIN) {
         v = BOARD_AUDIO_VOL_MIN;
@@ -413,8 +413,10 @@ static void apply_volume_delta(int delta) {
     }
     board_audio_set_volume((uint8_t)v);
     nvs_spk_volume_save((uint8_t)v);
-    board_audio_play_beep_hz(523, 200);
-    ESP_LOGI(TAG, "speaker volume %d", v);
+    if (beep_feedback) {
+        board_audio_play_beep_hz(523, 200);
+    }
+    ESP_LOGI(TAG, "speaker volume %d%s", v, beep_feedback ? "" : " (live TTS)");
 }
 
 static void volume_task(void *arg) {
@@ -423,16 +425,17 @@ static void volume_task(void *arg) {
     while (true) {
         bool k2 = board_button_key2_down();
         bool k3 = board_button_key3_down();
-        if (!s_listening && !s_tts_pcm_ok) {
+        if (!s_listening) {
+            const bool beep = !s_tts_pcm_ok;
             if (k2 && !was2) {
                 vTaskDelay(pdMS_TO_TICKS(60));
                 if (board_button_key2_down()) {
-                    apply_volume_delta(-BOARD_AUDIO_VOL_STEP);
+                    apply_volume_delta(-BOARD_AUDIO_VOL_STEP, beep);
                 }
             } else if (k3 && !was3) {
                 vTaskDelay(pdMS_TO_TICKS(60));
                 if (board_button_key3_down()) {
-                    apply_volume_delta(BOARD_AUDIO_VOL_STEP);
+                    apply_volume_delta(BOARD_AUDIO_VOL_STEP, beep);
                 }
             }
         }

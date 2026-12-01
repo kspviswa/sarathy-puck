@@ -55,7 +55,7 @@ flowchart LR
 2. **Stay connected** — WebSocket + `device.hello` → `hello.ok`; ring **green** when idle.
 3. **Talk** — wake or PTT → `listen.start` → stream audio → `listen.stop`.
 4. **Hear reply** — server sends `tts.sentence` + PCM; ring **green pulse** while speaking.
-5. **Volume** — **KEY2** / **KEY3** adjust speaker level (saved in NVS, audible beep per step).
+5. **Volume** — **KEY2** / **KEY3** adjust speaker level (NVS); **beep when idle**, **live level change** while Sarathy TTS is playing.
 
 **LED cheat sheet:** orange = setup · green = ready · red = listening · blue = thinking/reconnect · green pulse = speaking.
 
@@ -152,7 +152,7 @@ flowchart TB
 |------|---------|
 | `mic` | When listening: **320 samples @ 16 kHz** every **20 ms** to WebSocket; wake-path **VAD**. |
 | `ptt` | **KEY1** hold/release → `listen.start` / `listen.stop`. |
-| `vol` | **KEY2/KEY3** volume ± step, beep, NVS (idle only). |
+| `vol` | **KEY2/KEY3** volume ± step, NVS; beep if idle, else live DAC during TTS. |
 | `play` | TTS PCM from **~96 KB** buffer → I2S; pre-buffer **~150 ms**. |
 | `hb` | `heartbeat` every **20 s**. |
 | `wake_arm` | After `hello.ok`, delay **3 s**, start `microwakeword`. |
@@ -188,8 +188,8 @@ flowchart TB
     K3["KEY3 EXIO11"]
   end
   K1 --> C3["PTT — hold talk"]
-  K2 --> C4["Volume − (step 5, beep, NVS)"]
-  K3 --> C5["Volume + (step 5, beep, NVS)"]
+  K2 --> C4["Volume − (step 5, NVS)<br/>beep if idle · live during TTS"]
+  K3 --> C5["Volume + (step 5, NVS)<br/>beep if idle · live during TTS"]
 ```
 
 | Control | Electrical | Firmware |
@@ -201,7 +201,7 @@ flowchart TB
 | **KEY2** | EXIO10 | **Volume −** |
 | **KEY3** | EXIO11 | **Volume +** |
 
-Speaker **0–100** via ES8311; step in `BOARD_AUDIO_VOL_STEP` (`board_audio.h`, default **5**). Wake word needs **no button**.
+Speaker **0–100** via ES8311; step in `BOARD_AUDIO_VOL_STEP` (`board_audio.h`, default **5**). **Idle:** KEY2/KEY3 play a short beep at the new level. **During Sarathy TTS:** same keys retarget the DAC immediately (you hear the stream change)—no beep. Still disabled while **listening** (mic uplink). Wake word needs **no button**.
 
 ---
 
