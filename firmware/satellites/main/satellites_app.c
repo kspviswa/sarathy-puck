@@ -28,6 +28,7 @@ static const char *TAG = "satellites";
 #define SILENCE_END_MS 800
 #define SILENCE_ABS_MEAN 600     /* mean |sample| below this = silence (mic has 4x SW gain) */
 #define SPEECH_ABS_MEAN 900      /* above this = speech started */
+#define WAKE_TAIL_GRACE_MS 700   /* skip VAD for this long after wake (wake-phrase tail) */
 #define NO_SPEECH_TIMEOUT_MS 5000 /* give up if nothing is said after the wake word */
 
 static satellites_config_t s_cfg;
@@ -370,7 +371,9 @@ static void mic_stream_task(void *arg) {
                     if (++dbg_c % 10 == 0) {
                         ESP_LOGI(TAG, "vad mean=%d speech=%d silent=%d", mean, s_heard_speech, s_silent_chunks);
                     }
-                    if (mean >= SPEECH_ABS_MEAN) {
+                    if (elapsed_ms < WAKE_TAIL_GRACE_MS) {
+                        /* ignore the tail of the wake phrase itself */
+                    } else if (mean >= SPEECH_ABS_MEAN) {
                         s_heard_speech = true;
                         s_silent_chunks = 0;
                     } else if (s_heard_speech) {
