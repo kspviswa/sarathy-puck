@@ -7,7 +7,7 @@ static const char *TAG = "board_buttons";
 
 #define TCA9555_ADDR 0x20
 #define TCA_INPUT_P1 0x01
-/* Waveshare EXIO9 = port-1 bit 1 (Key1), active low. */
+/* Waveshare KEY1 = EXIO9 = TCA9555 port1 bit1 (see docs pinout). Active low. */
 #define KEY1_BIT (1u << 1)
 
 void board_buttons_init(void) {

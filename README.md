@@ -34,7 +34,13 @@ Credentials and server host live in **NVS**, set once via the onboard captive po
 
 ### Physical controls (firmware mapping)
 
-Waveshare boards expose **RESET**, **BOOT** (ESP32 GPIO0), a **battery power slide**, and **three round user keys** on the **TCA9555** I/O expander. Silkscreen may say Key1–Key3; **left-to-right order on the PCB can differ by batch**—below we map **logical Key1–Key3** (as in `board_buttons.c`) to behaviour. On our bench unit, **Key1 (EXIO9)** matched the **farthest** round key for PTT.
+Official pinout (buttons, **PWR** slide, **RESET**, **BOOT**, **KEY1–KEY3** on **TCA9555** **EXIO9–11**):
+
+![Waveshare ESP32-S3-AUDIO-Board — internal interfaces (buttons callout)](docs/ESP32-S3-AUDIO-Board-details-inter.jpg)
+
+*Source: [Waveshare ESP32-S3-AUDIO-Board product image](https://www.waveshare.com/img/devkit/ESP32-S3-AUDIO-Board/ESP32-S3-AUDIO-Board-details-inter.jpg). Use the diagram for physical layout; firmware mapping is in the table and mermaid below.*
+
+Along the top edge (per diagram): **PWR** → **RESET** → **BOOT** → **KEY1** → **KEY2** → **KEY3** (speaker toward bottom). **KEY1 = EXIO9** is the PTT input in this firmware.
 
 ```mermaid
 flowchart TB
@@ -52,9 +58,9 @@ flowchart TB
 
     subgraph Round["User keys (TCA9555 @ 0x20, active low)"]
       direction LR
-      K1["Key1<br/>EXIO9 · port1 bit1"]
-      K2["Key2<br/>port1 bit2*"]
-      K3["Key3<br/>port1 bit3*"]
+      K1["KEY1<br/>EXIO9"]
+      K2["KEY2<br/>EXIO10"]
+      K3["KEY3<br/>EXIO11"]
     end
   end
 
@@ -73,27 +79,18 @@ flowchart TB
   style C5 fill:#333,color:#aaa
 ```
 
-`*` Key2/Key3 **port bits are placeholders** until confirmed against Waveshare schematics; only **Key1** is wired in `firmware/satellites/main/board_buttons.c` today.
+Only **KEY1 / EXIO9** is implemented in `firmware/satellites/main/board_buttons.c` today; **EXIO10** and **EXIO11** are documented for the volume feature.
 
-| Control | Electrical | Sarathy firmware (v0.1.0) | Planned extension |
-|---------|------------|-----------------------------|-------------------|
-| Battery slide | Mechanical power | — | — |
-| **RESET** | ESP reset | Reboot | — |
+| Control (silkscreen) | Electrical (diagram) | Sarathy firmware (v0.1.0) | Planned extension |
+|----------------------|----------------------|-----------------------------|-------------------|
+| **PWR** | Battery slide | — | — |
+| **RESET** | `CHIP_PU` reset | Reboot | — |
 | **BOOT** | GPIO0 | Hold @ boot → Wi‑Fi portal; esptool flash | — |
-| **Key1** | TCA9555 EXIO9 | **Push-to-talk** (hold talk) | — |
-| **Key2** | TCA9555 TBD | — | **Volume −** (local `esp_codec_dev_set_out_vol`) |
-| **Key3** | TCA9555 TBD | — | **Volume +** |
+| **KEY1** | EXIO9 | **Push-to-talk** (hold talk) | — |
+| **KEY2** | EXIO10 | — | **Volume −** (local `esp_codec_dev_set_out_vol`) |
+| **KEY3** | EXIO11 | — | **Volume +** |
 
-To extend this diagram when volume lands: fill in the confirmed Key2/Key3 bits in `board_buttons.c`, change the **Planned** callouts to live behaviour, and add optional **NVS persistence** for level in the Key2/Key3 callout boxes.
-
-**ASCII sketch (not to scale)**
-
-```
-  [ Battery slide ]    [RESET]  [BOOT]     ( ● )    ( ● )    ( ● )
-      power only          |        |         Key3     Key2     Key1
-                          |        |       (future)  (future)   PTT
-                          +--------+ USB-C side of board
-```
+When volume ships: add `board_button_key2_down()` / `key3` on **EXIO10/11**, update the mermaid **Planned** callouts, optional **NVS** for level—keep this same Waveshare reference image as the physical anchor.
 
 Wake word **hey_sarathy** needs **no button** — microphone stays hot for on-device inference only until a wake hit opens the listen window.
 
